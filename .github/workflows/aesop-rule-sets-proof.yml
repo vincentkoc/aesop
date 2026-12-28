@@ -14,20 +14,21 @@ jobs:
     timeout-minutes: 30
     env:
       AESOP_BASE: f87ccd51e281863b9c2122609584fed4e6146ead
+      PROOF_PARENT: 67fd504153600948822107868d02915e2ddc39b5
       BATTERIES_BASE: 208461cbfb241b1a1c2bcb0b3f8e5d8f26a0d5a4
       LEAN_BASE: f0762daa887268d43a6198ba4c4eed7f8e3ad59b
       LEAN_NUM_THREADS: '2'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - name: Verify the exact upstream source and proof-only diff
         shell: bash
         run: |
           set -euo pipefail
           export GIT_NO_LAZY_FETCH=1
-          test "$(git rev-parse HEAD^)" = "$AESOP_BASE"
+          test "$(git rev-parse HEAD^)" = "$PROOF_PARENT"
           expected=$'.github/perf-proof/rule_sets.py\n.github/workflows/aesop-rule-sets-proof.yml'
           test "$(git diff --name-only "$AESOP_BASE" HEAD)" = "$expected"
           test "$(cat lean-toolchain)" = 'leanprover/lean4:v4.38.0-rc2'

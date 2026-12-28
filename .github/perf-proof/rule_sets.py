@@ -52,20 +52,19 @@ def emit(summary):
 def workload(count):
     lines = [
         "import Aesop",
-        "declare_aesop_rule_sets [Batch]",
         "structure BatchFact (index : Nat) : Prop where",
         "  witness : True",
     ]
     for index in range(count):
         lines.extend([
-            "@[aesop safe apply (rule_sets := [Batch])]",
+            "@[aesop safe apply]",
             f"theorem batchRule{index} : BatchFact {index} := ⟨True.intro⟩",
         ])
     for trial in range(64):
         index = trial * 37 % count
         lines.extend([
             f"example : BatchFact {index} := by",
-            "  aesop (rule_sets := [-builtin, -default, Batch]) (config := { terminal := true })",
+            "  aesop (rule_sets := [-builtin]) (config := { terminal := true })",
         ])
     return "\n".join(lines) + "\n"
 
@@ -74,7 +73,7 @@ def issue250(scratch, env):
     source = scratch / "Issue250.lean"
     source.write_text(ISSUE_250)
     execution = subprocess.run(
-        ["lean", "-j1", "-Dtrace.aesop.steps=true", "-DmaxTraceChildren=200", str(source)],
+        ["lean", "-j1", str(source)],
         capture_output=True, env=env, timeout=90,
     )
     output = (execution.stdout + execution.stderr).decode(errors="replace")
@@ -83,12 +82,13 @@ def issue250(scratch, env):
         "exit_code": execution.returncode,
         "unsolved_goals": "unsolved goals" in output,
         "heartbeat_timeout": "maximum number of heartbeats" in output,
-        "application_depth_limit": "application depth limit" in output,
-        "apply_hyps_step_entries": len(re.findall(r"(?m)^\s*\[aesop\.steps\][^\n]*applyHyps", output)),
+        "application_depth_limit": "maximum rule application depth" in output,
+        "apply_hyps_step_entries": len(re.findall(r"(?m)^\s*\[aesop\][^\n]*applyHyps", output)),
         "target_false": bool(re.search(r"⊢\s*False\b", output)),
         "target_p": bool(re.search(r"⊢\s*P\b", output)),
         "trace_lines": [line.strip() for line in output.splitlines()
-                        if "applyHyps" in line or "⊢ P" in line or "⊢ False" in line][:16],
+                        if "applyHyps" in line or "⊢ P" in line or "⊢ False" in line][:12],
+        "first_errors": [line.strip() for line in output.splitlines() if "error:" in line][:3],
     })
 
 
@@ -217,7 +217,8 @@ def main(scratch):
         issue250(scratch, before_env)
         TARGET.write_text(original.replace(PROFILE_POINT, PROFILE, 1))
         run(["lake", "--no-cache", "build", "--wfail"], timeout=480)
-        evidence = profile(workloads, after_env, before_env, scratch)
+        generated = {name: path for name, path in workloads.items() if name.startswith("RuleSet")}
+        evidence = profile(generated, after_env, before_env, scratch)
         large = evidence["RuleSet512"]
         if (large["first_rule_name_entries_rebuilt"] < 512 * 64 or
                 large["one_set_constructions"] != 64 or

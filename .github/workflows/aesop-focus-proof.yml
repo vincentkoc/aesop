@@ -1,0 +1,49 @@
+name: Aesop script focus proof
+
+on:
+  push:
+    branches: [perf-proof/aesop-438-focus]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: github.repository == 'vincentkoc/aesop'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      AESOP_BASE: f87ccd51e281863b9c2122609584fed4e6146ead
+      BATTERIES_BASE: 208461cbfb241b1a1c2bcb0b3f8e5d8f26a0d5a4
+      LEAN_BASE: f0762daa887268d43a6198ba4c4eed7f8e3ad59b
+      LEAN_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the exact upstream source and proof-only diff
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_NO_LAZY_FETCH=1
+          test "$(git rev-parse HEAD^)" = "$AESOP_BASE"
+          expected=$'.github/perf-proof/focus.py\n.github/workflows/aesop-focus-proof.yml'
+          test "$(git diff --name-only "$AESOP_BASE" HEAD)" = "$expected"
+          test "$(cat lean-toolchain)" = 'leanprover/lean4:v4.38.0-rc2'
+      - uses: leanprover/lean-action@f061402b660e0c34644504b324e830f2991d4865 # v1.6.1
+        with:
+          build: 'true'
+          test: 'false'
+          build-args: --wfail
+          use-github-cache: 'false'
+          use-mathlib-cache: 'false'
+      - name: Profile structured-script focus and compare coalesced intervals if warranted
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(GIT_NO_LAZY_FETCH=1 git -C .lake/packages/batteries rev-parse HEAD)" = "$BATTERIES_BASE"
+          version="$(lean --version)"
+          printf '%s\n' "$version"
+          grep -Fq "$LEAN_BASE" <<< "$version"
+          python3 .github/perf-proof/focus.py

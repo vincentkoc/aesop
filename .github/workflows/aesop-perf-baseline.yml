@@ -1,4 +1,4 @@
-name: Aesop exact baseline profile
+name: Aesop exact forward update diagnostic
 
 on:
   push:
@@ -25,11 +25,11 @@ jobs:
       - uses: leanprover/lean-action@f061402b660e0c34644504b324e830f2991d4865 # v1.6.1
         with:
           build: 'true'
-          test: 'true'
+          test: 'false'
           build-args: --wfail
           use-github-cache: 'false'
           use-mathlib-cache: 'false'
-      - name: Verify inputs and profile upstream tactic workloads
+      - name: Count forward rule elaborations in the upstream saturation fixture
         shell: bash
         run: |
           set -euo pipefail
@@ -44,48 +44,76 @@ jobs:
           python3 - <<'PY'
           import json
           import os
-          import pathlib
+          import re
           import resource
           import subprocess
           import tempfile
-          import time
-          from collections import Counter
+          from pathlib import Path
 
-          workloads = ["List", "SeqCalcProver", "Forward", "Tauto", "SaturatePerformance"]
-          phases = ["total", "search", "script", "ruleSelection", "forwardState", "ruleSetConstruction"]
+          fixture = Path("AesopTest/SaturatePerformance.lean").read_text()
+          assert fixture.count("#guard_msgs in") == 1
+          fixture = fixture.replace("#guard_msgs in", "#guard_msgs (pass trace, check all) in")
+          event = re.compile(r"^(\s*)\[(aesop\.forward(?:\.debug)?)\]\s*(.*)$")
+          max_trace_size = 16 * 1024 * 1024
           with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as scratch:
-              for name in workloads:
-                  records = pathlib.Path(scratch) / f"{name}.jsonl"
-                  command = ["lean", "-j1", f"-Daesop.stats.file={records}", f"AesopTest/{name}.lean"]
-                  previous_cpu = resource.getrusage(resource.RUSAGE_CHILDREN)
-                  start = time.monotonic_ns()
-                  completed = subprocess.run(command, capture_output=True, text=True, timeout=120)
-                  elapsed_ms = (time.monotonic_ns() - start) / 1e6
-                  current_cpu = resource.getrusage(resource.RUSAGE_CHILDREN)
-                  if completed.returncode:
-                      print("\n".join((completed.stdout + completed.stderr).splitlines()[-40:]))
-                  completed.check_returncode()
+              source = Path(scratch) / "SaturatePerformance.lean"
+              source.write_text(fixture)
+              trace = Path(scratch) / "trace.txt"
+              resource.setrlimit(resource.RLIMIT_FSIZE, (max_trace_size, max_trace_size))
+              with trace.open("w") as stream:
+                  result = subprocess.run(
+                      ["lean", "-j1", "-Dtrace.aesop.forward=true", "-Dtrace.aesop.forward.debug=true", str(source)],
+                      stdout=stream,
+                      stderr=subprocess.STDOUT,
+                      timeout=120,
+                  )
+              if result.returncode:
+                  with trace.open("rb") as stream:
+                      stream.seek(max(0, trace.stat().st_size - 4000))
+                      print(stream.read().decode(errors="replace"))
+                  result.check_returncode()
 
-                  output = {
-                      "workload": name,
-                      "file_errors": 0,
-                      "wall_ms": round(elapsed_ms, 2),
-                      "user_ms": round(1000 * (current_cpu.ru_utime - previous_cpu.ru_utime), 2),
-                  }
-                  if records.exists():
-                      calls = [json.loads(line) for line in records.read_text().splitlines()]
-                      assert calls, name
-                      rules = Counter()
-                      for call in calls:
-                          for rule in call["ruleStats"]:
-                              rules[rule["rule"]["rendered"]] += rule["elapsed"]
-                      output.update({
-                          "aesop_calls": len(calls),
-                          "goals_closed": sum(call["goalSolved"] for call in calls),
-                          "phase_ms": {phase: round(sum(call[phase] for call in calls) / 1e6, 2) for phase in phases},
-                          "rules_ms": {rule: round(elapsed / 1e6, 2) for rule, elapsed in rules.most_common(10)},
-                      })
-                  elif name != "SaturatePerformance":
-                      raise RuntimeError(f"no tactic profile recorded for {name}")
-                  print(json.dumps(output, sort_keys=True), flush=True)
+              updates = []
+              depth = None
+              with trace.open() as stream:
+                  for line in stream:
+                      item = event.match(line)
+                      if not item:
+                          continue
+                      indentation, trace_class, message = item.groups()
+                      indent = len(indentation)
+                      if trace_class == "aesop.forward" and "update rule state " in message:
+                          updates.append({"elab": 0, "clusters": 0, "adds": 0, "failed": False})
+                          depth = indent
+                          continue
+                      if depth is None or indent <= depth:
+                          depth = None
+                          continue
+                      current = updates[-1]
+                      if trace_class == "aesop.forward.debug" and "elab rule term" in message:
+                          current["elab"] += 1
+                      if trace_class == "aesop.forward" and "update cluster state " in message:
+                          current["clusters"] += 1
+                      if trace_class == "aesop.forward.debug" and "to slot " in message:
+                          if "add hyp " in message or "add pattern subst " in message:
+                              current["adds"] += 1
+                      if "failed to add hyp or pat inst" in message or "❌" in message:
+                          current["failed"] = True
+
+              elaborating = [update for update in updates if update["elab"]]
+              assert elaborating and any(update["adds"] for update in elaborating), "missing nested forward events"
+              print(json.dumps({
+                  "workload": "SaturatePerformance",
+                  "rule_updates": len(updates),
+                  "rule_elaborations": sum(update["elab"] for update in elaborating),
+                  "updates_with_elaboration_and_no_adds": sum(
+                      bool(update["clusters"]) and not update["adds"] and not update["failed"]
+                      for update in elaborating
+                  ),
+                  "elaborations_without_cluster_update": sum(not update["clusters"] for update in elaborating),
+                  "updates_with_diagnostic_failures": sum(update["failed"] for update in elaborating),
+                  "raw_hyp_or_pattern_adds": sum(update["adds"] for update in elaborating),
+                  "trace_bytes": trace.stat().st_size,
+                  "file_errors": 0,
+              }, sort_keys=True))
           PY
